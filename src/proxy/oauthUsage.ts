@@ -21,7 +21,7 @@
  */
 
 import { claudeLog } from "../logger"
-import { parseRetryAfterMs } from "./retryAfter"
+import { parseRetryAfterMs, RETRY_AFTER_MAX_SECONDS } from "./retryAfter"
 import { createPlatformCredentialStore, refreshOAuthToken, type CredentialStore } from "./tokenRefresh"
 
 const OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -187,11 +187,12 @@ const CACHE_TTL_MS_DEFAULT = 30_000
 // this bound, so genuinely dead credentials still surface as missing data.
 const STALE_MAX_MS_DEFAULT = 15 * 60_000
 const RATE_LIMIT_BACKOFF_MS_DEFAULT = 60_000
+const RATE_LIMIT_BACKOFF_MAX_MS = 60 * 60_000
 
 /** Per-profile cache. Key = profileId (or DEFAULT_KEY for the unscoped default). */
 const cacheByProfile = new Map<string, OAuthUsageSnapshot>()
 const inflightByProfile = new Map<string, Promise<RawUsageResult>>()
-const rateLimitedUntilByProfile = new Map<string, number>()
+const rateLimitByProfile = new Map<string, { until: number; fallbackMs?: number }>()
 const failureByProfile = new Map<string, OAuthUsageFailure>()
 const DEFAULT_KEY = "__default__"
 
@@ -380,7 +381,7 @@ export async function fetchOAuthUsage(opts?: FetchOAuthUsageOpts): Promise<OAuth
 /** Why a profile has no snapshot, judged from cooldown state alone. Used where
  *  the fetch itself didn't report a reason. */
 function missingReason(cacheKey: string): OAuthUsageError {
-  const until = rateLimitedUntilByProfile.get(cacheKey)
+  const until = rateLimitByProfile.get(cacheKey)?.until
   return until !== undefined && Date.now() < until ? "rate_limited" : "no_token"
 }
 
@@ -443,10 +444,9 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
   // A 429 must throttle forced and normal callers alike. Without a negative
   // cache, every quota poll retries immediately and can keep Anthropic's
   // private usage endpoint permanently rate-limited.
-  const rateLimitedUntil = rateLimitedUntilByProfile.get(cacheKey)
-  if (rateLimitedUntil !== undefined) {
-    if (Date.now() < rateLimitedUntil) return staleOr("rate_limited", "rate_limited", false)
-    rateLimitedUntilByProfile.delete(cacheKey)
+  const rateLimit = rateLimitByProfile.get(cacheKey)
+  if (rateLimit && Date.now() < rateLimit.until) {
+    return staleOr("rate_limited", "rate_limited", false)
   }
 
   const store = opts?.store ?? createPlatformCredentialStore({ claudeConfigDir: opts?.claudeConfigDir })
@@ -482,19 +482,18 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       }
       if ("__status" in result) {
         if (result.__status === 429) {
-          // Floor at the backoff, but cap at staleMaxMs: the cooldown suppresses
-          // every fetch, so one longer than the stale window would age the
-          // last-good snapshot out with nothing able to refresh it — staleOr
-          // starts returning null and the display blanks for the remainder.
-          // Capping means at most one retry per stale window, still far below
-          // the every-poll retries this backoff exists to stop.
-          // The cap never drops below the backoff floor, so a small staleMaxMs
-          // can't disarm the throttle this whole change exists to provide.
-          const retryAfterMs = Math.min(
-            Math.max(rateLimitBackoffMs, result.retryAfterMs ?? 0),
-            Math.max(staleMaxMs, rateLimitBackoffMs),
-          )
-          rateLimitedUntilByProfile.set(cacheKey, Date.now() + retryAfterMs)
+          let fallbackMs = rateLimit?.fallbackMs
+          if (result.retryAfterMs == null) {
+            fallbackMs = Math.max(rateLimitBackoffMs, Math.min(
+              RATE_LIMIT_BACKOFF_MAX_MS, fallbackMs === undefined ? rateLimitBackoffMs : fallbackMs * 2,
+            ))
+          }
+          const cappedRetryAfterMs =
+            result.retryAfterMs == null
+              ? null
+              : Math.min(result.retryAfterMs, RETRY_AFTER_MAX_SECONDS * 1000)
+          const delay = Math.max(rateLimitBackoffMs, cappedRetryAfterMs ?? fallbackMs ?? 0)
+          rateLimitByProfile.set(cacheKey, { until: Date.now() + delay, fallbackMs })
         }
         claudeLog("oauth_usage.upstream_error", { profile: cacheKey, status: result.__status })
         return staleOr(
@@ -503,9 +502,9 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
         )
       }
 
-      rateLimitedUntilByProfile.delete(cacheKey)
-      failureByProfile.delete(cacheKey)
       const snapshot = buildSnapshot(result)
+      rateLimitByProfile.delete(cacheKey)
+      failureByProfile.delete(cacheKey)
       cacheByProfile.set(cacheKey, snapshot)
       return { snapshot, error: null }
     } catch (err) {
@@ -537,6 +536,6 @@ export function peekOAuthUsage(profileId?: string | null): OAuthUsageSnapshot | 
 export function resetOAuthUsageCache(): void {
   cacheByProfile.clear()
   inflightByProfile.clear()
-  rateLimitedUntilByProfile.clear()
+  rateLimitByProfile.clear()
   failureByProfile.clear()
 }
